@@ -108,6 +108,7 @@ jobs:
         uses: actions/download-artifact@v8.0.2
         with:
           name: package
+          path: dist
         
       - name: Push to AWS S3
         run: |

@@ -148,13 +148,31 @@ class DB {
   async addDinerOrder(user, order) {
     const connection = await this.getConnection();
     try {
+      if (!order || !Array.isArray(order.items) || order.items.length === 0) {
+        throw new StatusCodeError('order must include at least one menu item', 400);
+      }
+
+      const items = [];
+      for (const item of order.items) {
+        if (!item || item.menuId == null) {
+          throw new StatusCodeError('each order item must include a menu ID', 400);
+        }
+
+        const menuItems = await this.query(connection, `SELECT id, description, price FROM menu WHERE id=?`, [item.menuId]);
+        if (menuItems.length === 0) {
+          throw new StatusCodeError(`unknown menu item ${item.menuId}`, 400);
+        }
+
+        const menuItem = menuItems[0];
+        items.push({ menuId: menuItem.id, description: menuItem.description, price: menuItem.price });
+      }
+
       const orderResult = await this.query(connection, `INSERT INTO dinerOrder (dinerId, franchiseId, storeId, date) VALUES (?, ?, ?, now())`, [user.id, order.franchiseId, order.storeId]);
       const orderId = orderResult.insertId;
-      for (const item of order.items) {
-        const menuId = await this.getID(connection, 'id', item.menuId, 'menu');
-        await this.query(connection, `INSERT INTO orderItem (orderId, menuId, description, price) VALUES (?, ?, ?, ?)`, [orderId, menuId, item.description, item.price]);
+      for (const item of items) {
+        await this.query(connection, `INSERT INTO orderItem (orderId, menuId, description, price) VALUES (?, ?, ?, ?)`, [orderId, item.menuId, item.description, item.price]);
       }
-      return { ...order, id: orderId };
+      return { ...order, items, id: orderId };
     } finally {
       connection.end();
     }

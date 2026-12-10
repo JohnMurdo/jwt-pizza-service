@@ -93,4 +93,56 @@ test('get menu as registered user', async () => {
   expect(menuRes.body.some((pizza) => pizza.title && pizza.title.toLowerCase().includes('crusty'))).toBe(true);
 });
 
+test('create order uses server-side menu details', async () => {
+  const fetchMock = jest.spyOn(global, 'fetch').mockResolvedValue({
+    ok: true,
+    json: async () => ({ reportUrl: 'https://factory.test/report', jwt: 'factory-token' }),
+  });
+
+  try {
+    const orderRes = await request(app)
+      .post('/api/order')
+      .set('Authorization', `Bearer ${testUserAuthToken}`)
+      .send({
+        franchiseId: 1,
+        storeId: 1,
+        items: [{ menuId: 1, description: 'Tampered description', price: 0.000001 }],
+      });
+
+    expect(orderRes.status).toBe(200);
+    expect(orderRes.body.order.items).toEqual([
+      { menuId: 1, description: 'A crunchy, satisfying slice of pizza perfection', price: 0.006 },
+    ]);
+
+    const ordersRes = await request(app)
+      .get('/api/order')
+      .set('Authorization', `Bearer ${testUserAuthToken}`);
+    expect(ordersRes.body.orders[0].items[0]).toMatchObject(orderRes.body.order.items[0]);
+
+    const factoryOrder = JSON.parse(fetchMock.mock.calls[0][1].body).order;
+    expect(factoryOrder.items).toEqual(orderRes.body.order.items);
+  } finally {
+    fetchMock.mockRestore();
+  }
+});
+
+test('reject order containing unknown menu item', async () => {
+  const fetchMock = jest.spyOn(global, 'fetch').mockResolvedValue({
+    ok: true,
+    json: async () => ({ reportUrl: 'https://factory.test/report', jwt: 'factory-token' }),
+  });
+
+  try {
+    const orderRes = await request(app)
+      .post('/api/order')
+      .set('Authorization', `Bearer ${testUserAuthToken}`)
+      .send({ franchiseId: 1, storeId: 1, items: [{ menuId: 999999 }] });
+
+    expect(orderRes.status).toBe(400);
+    expect(fetchMock).not.toHaveBeenCalled();
+  } finally {
+    fetchMock.mockRestore();
+  }
+});
+
 

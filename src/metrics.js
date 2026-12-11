@@ -1,6 +1,7 @@
 // Metrics are aggregated in memory until the Grafana exporter drains a snapshot.
 // Keep attributes low-cardinality: do not add user IDs, emails, or raw URLs.
 const pendingMetrics = new Map();
+const activeUserIds = new Set();
 
 function metricKey(name, attributes) {
   const orderedAttributes = Object.fromEntries(
@@ -65,6 +66,10 @@ function requestTracker(req, res, next) {
 
     recordCounter('http_requests_total', 1, attributes);
     recordDuration('http_request_duration_ms', durationMs, attributes);
+
+    if (req.user?.id != null) {
+      recordActiveUser(req.user.id);
+    }
   });
 
   next();
@@ -72,6 +77,12 @@ function requestTracker(req, res, next) {
 
 function recordAuthAttempt(success) {
   recordCounter('auth_attempts_total', 1, { outcome: success ? 'success' : 'failure' });
+}
+
+function recordActiveUser(userId) {
+  if (userId != null) {
+    activeUserIds.add(userId);
+  }
 }
 
 function pizzaPurchase(success, latencyMs, price = 0, pizzas = 1) {
@@ -89,12 +100,20 @@ function pizzaPurchase(success, latencyMs, price = 0, pizzas = 1) {
 function takeSnapshot() {
   const snapshot = [...pendingMetrics.values()];
   pendingMetrics.clear();
+  snapshot.push({
+    name: 'active_users',
+    type: 'gauge',
+    attributes: {},
+    value: activeUserIds.size,
+  });
+  activeUserIds.clear();
   return snapshot;
 }
 
 module.exports = {
   requestTracker,
   recordAuthAttempt,
+  recordActiveUser,
   pizzaPurchase,
   takeSnapshot,
 };

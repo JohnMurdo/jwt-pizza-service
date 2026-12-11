@@ -1,7 +1,11 @@
 // Metrics are aggregated in memory until the Grafana exporter drains a snapshot.
 // Keep attributes low-cardinality: do not add user IDs, emails, or raw URLs.
+const os = require('os');
+
 const pendingMetrics = new Map();
 const activeUserIds = new Set();
+let previousCpuTimes;
+let systemMetricsTimer;
 
 function metricKey(name, attributes) {
   const orderedAttributes = Object.fromEntries(
@@ -41,6 +45,65 @@ function recordDuration(name, valueMs, attributes = {}) {
   metric.min = Math.min(metric.min, valueMs);
   metric.max = Math.max(metric.max, valueMs);
   pendingMetrics.set(key, metric);
+}
+
+function recordGauge(name, value, attributes = {}) {
+  if (!Number.isFinite(value)) {
+    return;
+  }
+
+  const key = metricKey(name, attributes);
+  pendingMetrics.set(key, { name, type: 'gauge', attributes, value });
+}
+
+function readCpuTimes() {
+  const cpus = os.cpus();
+  if (!cpus.length) {
+    return null;
+  }
+
+  return cpus.reduce((totals, cpu) => {
+    const times = cpu.times;
+    totals.total += times.user + times.nice + times.sys + times.irq + times.idle;
+    totals.idle += times.idle;
+    return totals;
+  }, { total: 0, idle: 0 });
+}
+
+function collectSystemMetrics() {
+  const currentCpuTimes = readCpuTimes();
+  if (previousCpuTimes && currentCpuTimes) {
+    const totalDelta = currentCpuTimes.total - previousCpuTimes.total;
+    const idleDelta = currentCpuTimes.idle - previousCpuTimes.idle;
+    if (totalDelta > 0) {
+      const cpuUsagePercent = ((totalDelta - idleDelta) / totalDelta) * 100;
+      recordGauge('system_cpu_usage_percent', cpuUsagePercent);
+    }
+  }
+  previousCpuTimes = currentCpuTimes;
+
+  const totalMemory = os.totalmem();
+  if (totalMemory > 0) {
+    const usedMemory = totalMemory - os.freemem();
+    recordGauge('system_memory_usage_percent', (usedMemory / totalMemory) * 100);
+  }
+}
+
+function startSystemMetrics(periodMs = 15000) {
+  if (systemMetricsTimer) {
+    return systemMetricsTimer;
+  }
+
+  collectSystemMetrics();
+  systemMetricsTimer = setInterval(() => {
+    try {
+      collectSystemMetrics();
+    } catch (error) {
+      console.error('Error collecting system metrics', error);
+    }
+  }, periodMs);
+  systemMetricsTimer.unref();
+  return systemMetricsTimer;
 }
 
 function getRouteLabel(req) {
@@ -115,5 +178,7 @@ module.exports = {
   recordAuthAttempt,
   recordActiveUser,
   pizzaPurchase,
+  collectSystemMetrics,
+  startSystemMetrics,
   takeSnapshot,
 };

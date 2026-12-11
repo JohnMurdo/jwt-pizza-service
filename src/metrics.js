@@ -269,6 +269,7 @@ async function sendMetrics() {
       Accept: 'application/json',
     },
     body: JSON.stringify(pendingExport.payload),
+    signal: AbortSignal.timeout(10000),
   });
 
   if (!response.ok) {

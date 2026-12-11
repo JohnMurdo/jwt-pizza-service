@@ -59,6 +59,59 @@ function log(event) {
   scheduleFlush();
 }
 
+function bodyForLog(body) {
+  if (Buffer.isBuffer(body)) {
+    return body.toString('utf8');
+  }
+
+  if (typeof body === 'string') {
+    try {
+      return sanitize(JSON.parse(body));
+    } catch {
+      return sanitize(body);
+    }
+  }
+
+  return sanitize(body ?? null);
+}
+
+function httpLogger(req, res, next) {
+  const authorizationHeaderPresent = Boolean(req.headers.authorization);
+  let responseBody = null;
+  let hasResponseBody = false;
+
+  const originalJson = res.json;
+  res.json = function json(body) {
+    responseBody = bodyForLog(body);
+    hasResponseBody = true;
+    return originalJson.call(this, body);
+  };
+
+  const originalSend = res.send;
+  res.send = function send(body) {
+    if (!hasResponseBody) {
+      responseBody = bodyForLog(body);
+      hasResponseBody = true;
+    }
+    return originalSend.call(this, body);
+  };
+
+  res.once('finish', () => {
+    log({
+      event: 'http_request',
+      method: req.method,
+      path: req.path,
+      statusCode: res.statusCode,
+      authorizationHeaderPresent,
+      user: authorizationHeaderPresent && req.user?.id != null ? { id: req.user.id } : null,
+      requestBody: bodyForLog(req.body),
+      responseBody: hasResponseBody ? responseBody : null,
+    });
+  });
+
+  next();
+}
+
 function scheduleFlush() {
   if (flushTimer || flushInProgress) {
     return;
@@ -120,4 +173,5 @@ module.exports = {
   log,
   flushLogs,
   sanitize,
+  httpLogger,
 };

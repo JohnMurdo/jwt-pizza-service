@@ -178,7 +178,6 @@ function takeSnapshot() {
       const cumulative = cumulativeMetrics.get(key) || { ...metric, value: 0 };
       cumulative.value += metric.value;
       cumulativeMetrics.set(key, cumulative);
-      snapshot.push({ ...cumulative });
     } else if (metric.type === 'histogram') {
       const cumulative = cumulativeMetrics.get(key) || {
         ...metric,
@@ -194,12 +193,17 @@ function takeSnapshot() {
       cumulative.max = Math.max(cumulative.max, metric.max);
       cumulative.bucketCounts = cumulative.bucketCounts.map((count, index) => count + metric.bucketCounts[index]);
       cumulativeMetrics.set(key, cumulative);
-      snapshot.push({ ...cumulative, bucketCounts: [...cumulative.bucketCounts] });
     } else {
       snapshot.push(metric);
     }
   }
   pendingMetrics.clear();
+  for (const metric of cumulativeMetrics.values()) {
+    snapshot.push({
+      ...metric,
+      ...(metric.type === 'histogram' ? { bucketCounts: [...metric.bucketCounts] } : {}),
+    });
+  }
   snapshot.push({
     name: 'active_users',
     type: 'gauge',

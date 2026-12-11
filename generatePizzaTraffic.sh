@@ -3,10 +3,13 @@
 # Check if host is provided as a command line argument
 if [ -z "$1" ]; then
   echo "Usage: $0 <host>"
-  echo "Example: $0 http://localhost:3000"
+  echo "Example: $0 https://pizza-service.scripfest.click"
   exit 1
 fi
-host=$1
+host="${1%/}"
+if [[ "$host" != http://* && "$host" != https://* ]]; then
+  host="https://$host"
+fi
 
 # Trap SIGINT (Ctrl+C) to execute the cleanup function
 cleanup() {
@@ -18,7 +21,7 @@ trap cleanup SIGINT
 
 # Wrap curl command to return HTTP response codes
 execute_curl() {
-  echo $(eval "curl -s -o /dev/null -w \"%{http_code}\" $1")
+  echo $(eval "curl -sS --connect-timeout 10 -o /dev/null -w \"%{http_code}\" $1")
 }
 
 # Function to login and get a token

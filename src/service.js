@@ -51,8 +51,22 @@ app.use('*', (req, res) => {
 
 // Default error handler for all exceptions and errors.
 app.use((err, req, res, next) => {
-  res.status(err.statusCode ?? 500).json({ message: err.message, stack: err.stack });
-  next();
+  const statusCode = Number(err.statusCode) || 500;
+  logger.log({
+    event: 'unhandled_exception',
+    method: req.method,
+    path: req.path,
+    statusCode,
+    errorName: err.name,
+    errorMessage: err.message,
+  });
+
+  if (res.headersSent) {
+    return next(err);
+  }
+
+  const message = statusCode >= 500 ? 'internal server error' : err.message;
+  res.status(statusCode).json({ message: logger.sanitize(message) });
 });
 
 module.exports = app;

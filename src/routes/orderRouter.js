@@ -4,6 +4,7 @@ const { Role, DB } = require('../database/database.js');
 const { authRouter } = require('./authRouter.js');
 const { asyncHandler, StatusCodeError } = require('../endpointHelper.js');
 const metrics = require('../metrics.js');
+const logger = require('../logger.js');
 
 const orderRouter = express.Router();
 
@@ -80,19 +81,42 @@ orderRouter.post(
   asyncHandler(async (req, res) => {
     const orderReq = req.body;
     const order = await DB.addDinerOrder(req.user, orderReq);
+    const factoryUrl = `${config.factory.url}/api/order`;
+    const factoryRequestBody = {
+      diner: { id: req.user.id, name: req.user.name, email: req.user.email },
+      order,
+    };
+    logger.log({
+      event: 'factory_request',
+      method: 'POST',
+      url: factoryUrl,
+      requestBody: factoryRequestBody,
+    });
+
     const startedAt = process.hrtime.bigint();
     let r;
     let j;
     try {
-      r = await fetch(`${config.factory.url}/api/order`, {
+      r = await fetch(factoryUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', authorization: `Bearer ${config.factory.apiKey}` },
-        body: JSON.stringify({ diner: { id: req.user.id, name: req.user.name, email: req.user.email }, order }),
+        body: JSON.stringify(factoryRequestBody),
       });
       j = await r.json();
+      logger.log({
+        event: 'factory_response',
+        statusCode: r.status,
+        responseBody: j,
+      });
     } catch (error) {
       const latencyMs = Number(process.hrtime.bigint() - startedAt) / 1e6;
       metrics.pizzaPurchase(false, latencyMs, 0, 0);
+      logger.log({
+        event: 'factory_response',
+        outcome: 'failure',
+        statusCode: r?.status ?? null,
+        errorName: error.name,
+      });
       throw error;
     }
 

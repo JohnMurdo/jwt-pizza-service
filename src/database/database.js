@@ -4,6 +4,12 @@ const config = require('../config.js');
 const { StatusCodeError } = require('../endpointHelper.js');
 const { Role } = require('../model/model.js');
 const dbModel = require('./dbModel.js');
+const logger = require('../logger.js');
+
+function sqlTemplate(sql) {
+  return String(sql).replace(/'(?:''|[^'])*'|"(?:""|[^"])*"/g, '?');
+}
+
 class DB {
   constructor() {
     this.initialized = this.initializeDatabase();
@@ -312,12 +318,41 @@ async createStore(franchiseId, store) {
   }
 
   async query(connection, sql, params) {
-    const [results] = await connection.execute(sql, params);
-    return results;
+    return this.executeQuery(connection, sql, params, true);
+  }
+
+  async executeQuery(connection, sql, params, prepared = true) {
+    const startedAt = process.hrtime.bigint();
+    const safeSql = sqlTemplate(sql);
+    try {
+      const [results] = prepared
+        ? await connection.execute(sql, params)
+        : await connection.query(sql, params);
+      logger.log({
+        event: 'database_query',
+        sql: safeSql,
+        outcome: 'success',
+        durationMs: Number(process.hrtime.bigint() - startedAt) / 1e6,
+      });
+      return results;
+    } catch (error) {
+      logger.log({
+        event: 'database_query',
+        sql: safeSql,
+        outcome: 'failure',
+        errorCode: error.code || 'DATABASE_ERROR',
+        durationMs: Number(process.hrtime.bigint() - startedAt) / 1e6,
+      });
+      throw error;
+    }
+  }
+
+  async rawQuery(connection, sql) {
+    return this.executeQuery(connection, sql, undefined, false);
   }
 
   async getID(connection, key, value, table) {
-    const [rows] = await connection.execute(`SELECT id FROM ${table} WHERE ${key}=?`, [value]);
+    const rows = await this.query(connection, `SELECT id FROM ${table} WHERE ${key}=?`, [value]);
     if (rows.length > 0) {
       return rows[0].id;
     }
@@ -339,7 +374,7 @@ async createStore(franchiseId, store) {
       decimalNumbers: true,
     });
     if (setUse) {
-      await connection.query(`USE ${config.db.connection.database}`);
+      await this.rawQuery(connection, `USE ${config.db.connection.database}`);
     }
     return connection;
   }
@@ -351,15 +386,15 @@ async createStore(franchiseId, store) {
         const dbExists = await this.checkDatabaseExists(connection);
         console.log(dbExists ? 'Database exists' : 'Database does not exist, creating it');
 
-        await connection.query(`CREATE DATABASE IF NOT EXISTS ${config.db.connection.database}`);
-        await connection.query(`USE ${config.db.connection.database}`);
+        await this.rawQuery(connection, `CREATE DATABASE IF NOT EXISTS ${config.db.connection.database}`);
+        await this.rawQuery(connection, `USE ${config.db.connection.database}`);
 
         if (!dbExists) {
           console.log('Successfully created database');
         }
 
         for (const statement of dbModel.tableCreateStatements) {
-          await connection.query(statement);
+          await this.rawQuery(connection, statement);
         }
 
         if (!dbExists) {
@@ -370,12 +405,16 @@ async createStore(franchiseId, store) {
         connection.end();
       }
     } catch (err) {
-      console.error(JSON.stringify({ message: 'Error initializing database', exception: err.message, connection: config.db.connection }));
+      logger.log({
+        event: 'database_initialization_error',
+        errorCode: err.code || 'DATABASE_ERROR',
+      });
+      console.error('Error initializing database', err.code || 'DATABASE_ERROR');
     }
   }
 
   async checkDatabaseExists(connection) {
-    const [rows] = await connection.execute(`SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = ?`, [config.db.connection.database]);
+    const rows = await this.query(connection, `SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = ?`, [config.db.connection.database]);
     return rows.length > 0;
   }
 }

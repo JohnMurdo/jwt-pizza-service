@@ -4,6 +4,7 @@ const os = require('os');
 const config = require('./config.js');
 
 const pendingMetrics = new Map();
+const cumulativeMetrics = new Map();
 const activeUserIds = new Set();
 const latencyBucketBounds = [1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000];
 let previousCpuTimes;
@@ -12,6 +13,7 @@ let metricsExportTimer;
 let metricsExportInProgress = false;
 let pendingExport;
 let lastExportTimeNs = BigInt(Date.now()) * 1000000n;
+const metricsStartTimeNs = lastExportTimeNs;
 
 function metricKey(name, attributes) {
   const orderedAttributes = Object.fromEntries(
@@ -170,7 +172,33 @@ function pizzaPurchase(success, latencyMs, price = 0, pizzas = 1) {
 }
 
 function takeSnapshot() {
-  const snapshot = [...pendingMetrics.values()];
+  const snapshot = [];
+  for (const [key, metric] of pendingMetrics.entries()) {
+    if (metric.type === 'counter') {
+      const cumulative = cumulativeMetrics.get(key) || { ...metric, value: 0 };
+      cumulative.value += metric.value;
+      cumulativeMetrics.set(key, cumulative);
+      snapshot.push({ ...cumulative });
+    } else if (metric.type === 'histogram') {
+      const cumulative = cumulativeMetrics.get(key) || {
+        ...metric,
+        count: 0,
+        sum: 0,
+        min: metric.min,
+        max: metric.max,
+        bucketCounts: Array(latencyBucketBounds.length + 1).fill(0),
+      };
+      cumulative.count += metric.count;
+      cumulative.sum += metric.sum;
+      cumulative.min = Math.min(cumulative.min, metric.min);
+      cumulative.max = Math.max(cumulative.max, metric.max);
+      cumulative.bucketCounts = cumulative.bucketCounts.map((count, index) => count + metric.bucketCounts[index]);
+      cumulativeMetrics.set(key, cumulative);
+      snapshot.push({ ...cumulative, bucketCounts: [...cumulative.bucketCounts] });
+    } else {
+      snapshot.push(metric);
+    }
+  }
   pendingMetrics.clear();
   snapshot.push({
     name: 'active_users',
@@ -197,10 +225,14 @@ function toOtlpMetric(metric, startTimeUnixNano, timeUnixNano) {
 
   if (metric.type === 'counter') {
     return {
-      name: metric.name,
+      name: metric.name.endsWith('_total') ? metric.name.slice(0, -6) : metric.name,
       sum: {
-        dataPoints: [{ ...point, startTimeUnixNano: String(startTimeUnixNano), asDouble: metric.value }],
-        aggregationTemporality: 1,
+        dataPoints: [{
+          ...point,
+          startTimeUnixNano: String(startTimeUnixNano),
+          ...(Number.isSafeInteger(metric.value) ? { asInt: String(metric.value) } : { asDouble: metric.value }),
+        }],
+        aggregationTemporality: 2,
         isMonotonic: true,
       },
     };
@@ -220,7 +252,7 @@ function toOtlpMetric(metric, startTimeUnixNano, timeUnixNano) {
           bucketCounts: metric.bucketCounts.map(String),
           explicitBounds: latencyBucketBounds,
         }],
-        aggregationTemporality: 1,
+        aggregationTemporality: 2,
       },
     };
   }
@@ -253,9 +285,12 @@ async function sendMetrics() {
 
   if (!pendingExport) {
     const snapshot = takeSnapshot();
-    const timeUnixNano = BigInt(Date.now()) * 1000000n;
+    let timeUnixNano = BigInt(Date.now()) * 1000000n;
+    if (timeUnixNano <= lastExportTimeNs) {
+      timeUnixNano = lastExportTimeNs + 1n;
+    }
     pendingExport = {
-      payload: createOtlpPayload(snapshot, lastExportTimeNs, timeUnixNano),
+      payload: createOtlpPayload(snapshot, metricsStartTimeNs, timeUnixNano),
       timeUnixNano,
     };
   }
@@ -272,8 +307,21 @@ async function sendMetrics() {
     signal: AbortSignal.timeout(10000),
   });
 
+  const responseBody = await response.text();
   if (!response.ok) {
-    throw new Error(`Grafana metrics export failed with HTTP ${response.status}`);
+    throw new Error(`Grafana metrics export failed with HTTP ${response.status}: ${responseBody.slice(0, 500)}`);
+  }
+
+  if (responseBody) {
+    try {
+      const responseData = JSON.parse(responseBody);
+      const rejectedDataPoints = responseData.partialSuccess?.rejectedDataPoints ?? 0;
+      if (rejectedDataPoints > 0) {
+        console.error('Grafana rejected metric data points', responseData.partialSuccess);
+      }
+    } catch {
+      // Some OTLP endpoints return an empty or non-JSON success body.
+    }
   }
 
   lastExportTimeNs = pendingExport.timeUnixNano;

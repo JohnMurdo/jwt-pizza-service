@@ -1,11 +1,17 @@
 // Metrics are aggregated in memory until the Grafana exporter drains a snapshot.
 // Keep attributes low-cardinality: do not add user IDs, emails, or raw URLs.
 const os = require('os');
+const config = require('./config.js');
 
 const pendingMetrics = new Map();
 const activeUserIds = new Set();
+const latencyBucketBounds = [1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000];
 let previousCpuTimes;
 let systemMetricsTimer;
+let metricsExportTimer;
+let metricsExportInProgress = false;
+let pendingExport;
+let lastExportTimeNs = BigInt(Date.now()) * 1000000n;
 
 function metricKey(name, attributes) {
   const orderedAttributes = Object.fromEntries(
@@ -39,11 +45,14 @@ function recordDuration(name, valueMs, attributes = {}) {
     sum: 0,
     min: valueMs,
     max: valueMs,
+    bucketCounts: Array(latencyBucketBounds.length + 1).fill(0),
   };
   metric.count += 1;
   metric.sum += valueMs;
   metric.min = Math.min(metric.min, valueMs);
   metric.max = Math.max(metric.max, valueMs);
+  const bucketIndex = latencyBucketBounds.findIndex((bound) => valueMs <= bound);
+  metric.bucketCounts[bucketIndex === -1 ? latencyBucketBounds.length : bucketIndex] += 1;
   pendingMetrics.set(key, metric);
 }
 
@@ -173,6 +182,124 @@ function takeSnapshot() {
   return snapshot;
 }
 
+function toOtlpAttributes(attributes) {
+  return Object.entries(attributes).map(([key, value]) => ({
+    key,
+    value: { stringValue: String(value) },
+  }));
+}
+
+function toOtlpMetric(metric, startTimeUnixNano, timeUnixNano) {
+  const point = {
+    attributes: toOtlpAttributes(metric.attributes),
+    timeUnixNano: String(timeUnixNano),
+  };
+
+  if (metric.type === 'counter') {
+    return {
+      name: metric.name,
+      sum: {
+        dataPoints: [{ ...point, startTimeUnixNano: String(startTimeUnixNano), asDouble: metric.value }],
+        aggregationTemporality: 1,
+        isMonotonic: true,
+      },
+    };
+  }
+
+  if (metric.type === 'histogram') {
+    return {
+      name: metric.name,
+      histogram: {
+        dataPoints: [{
+          ...point,
+          startTimeUnixNano: String(startTimeUnixNano),
+          count: String(metric.count),
+          sum: metric.sum,
+          min: metric.min,
+          max: metric.max,
+          bucketCounts: metric.bucketCounts.map(String),
+          explicitBounds: latencyBucketBounds,
+        }],
+        aggregationTemporality: 1,
+      },
+    };
+  }
+
+  return {
+    name: metric.name,
+    gauge: { dataPoints: [{ ...point, asDouble: metric.value }] },
+  };
+}
+
+function createOtlpPayload(snapshot, startTimeUnixNano, timeUnixNano) {
+  return {
+    resourceMetrics: [{
+      resource: {
+        attributes: [{ key: 'service.name', value: { stringValue: config.metrics.source } }],
+      },
+      scopeMetrics: [{
+        scope: { name: 'jwt-pizza-service.metrics' },
+        metrics: snapshot.map((metric) => toOtlpMetric(metric, startTimeUnixNano, timeUnixNano)),
+      }],
+    }],
+  };
+}
+
+async function sendMetrics() {
+  const metricsConfig = config.metrics;
+  if (!metricsConfig?.endpointUrl || !metricsConfig.accountId || !metricsConfig.apiKey || !metricsConfig.source) {
+    throw new Error('Grafana metrics configuration is incomplete');
+  }
+
+  if (!pendingExport) {
+    const snapshot = takeSnapshot();
+    const timeUnixNano = BigInt(Date.now()) * 1000000n;
+    pendingExport = {
+      payload: createOtlpPayload(snapshot, lastExportTimeNs, timeUnixNano),
+      timeUnixNano,
+    };
+  }
+
+  const authorization = Buffer.from(`${metricsConfig.accountId}:${metricsConfig.apiKey}`).toString('base64');
+  const response = await fetch(metricsConfig.endpointUrl, {
+    method: 'POST',
+    headers: {
+      Authorization: `Basic ${authorization}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify(pendingExport.payload),
+  });
+
+  if (!response.ok) {
+    throw new Error(`Grafana metrics export failed with HTTP ${response.status}`);
+  }
+
+  lastExportTimeNs = pendingExport.timeUnixNano;
+  pendingExport = undefined;
+}
+
+function startMetricsExporter(periodMs = 60000) {
+  if (metricsExportTimer) {
+    return metricsExportTimer;
+  }
+
+  metricsExportTimer = setInterval(() => {
+    if (metricsExportInProgress) {
+      return;
+    }
+
+    metricsExportInProgress = true;
+    sendMetrics()
+      .catch((error) => console.error('Error sending metrics to Grafana', error))
+      .finally(() => {
+        metricsExportInProgress = false;
+      });
+  }, periodMs);
+  metricsExportTimer.unref();
+  return metricsExportTimer;
+}
+
 module.exports = {
   requestTracker,
   recordAuthAttempt,
@@ -180,5 +307,7 @@ module.exports = {
   pizzaPurchase,
   collectSystemMetrics,
   startSystemMetrics,
+  sendMetrics,
+  startMetricsExporter,
   takeSnapshot,
 };
